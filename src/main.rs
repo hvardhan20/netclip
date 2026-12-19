@@ -1,0 +1,335 @@
+use std::{
+    env, fs, io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+const OWNER_HEADER: &str = "x-netclip-owner";
+const FILENAME_HEADER: &str = "x-netclip-filename";
+
+#[derive(Clone)]
+struct Store(Arc<Mutex<Connection>>);
+
+impl Store {
+    async fn query<T, F>(&self, query: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let connection = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let mut connection = connection.lock().map_err(ApiError::internal)?;
+            query(&mut connection).map_err(ApiError::internal)
+        })
+        .await
+        .map_err(ApiError::internal)?
+    }
+}
+
+#[derive(Serialize)]
+struct Clip {
+    id: i64,
+    created_at: String,
+    text: Option<String>,
+    filename: Option<String>,
+    size: Option<i64>,
+    can_remove: bool,
+}
+
+#[derive(Serialize)]
+struct CreatedClip {
+    id: i64,
+}
+
+struct ApiError(StatusCode, &'static str);
+
+impl ApiError {
+    fn internal(error: impl std::fmt::Display) -> Self {
+        eprintln!("Netclip database operation failed: {error}");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not access the board.",
+        )
+    }
+
+    fn missing() -> Self {
+        Self(
+            StatusCode::NOT_FOUND,
+            "This item is no longer available to you.",
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, self.1).into_response()
+    }
+}
+
+fn owner(headers: &HeaderMap) -> Result<String, ApiError> {
+    headers
+        .get(OWNER_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .map(str::to_owned)
+        .ok_or(ApiError(
+            StatusCode::BAD_REQUEST,
+            "A browser ID is required.",
+        ))
+}
+
+async fn list_clips(
+    State(store): State<Store>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Clip>>, ApiError> {
+    let owner = headers
+        .get(OWNER_HEADER)
+        .map(|_| self::owner(&headers))
+        .transpose()?;
+    let clips = store
+        .query(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, created_at, text, filename, length(file), coalesce(owner = ?1, 0)
+                 FROM clips ORDER BY id DESC",
+            )?;
+            statement
+                .query_map([owner], |row| {
+                    Ok(Clip {
+                        id: row.get(0)?,
+                        created_at: row.get(1)?,
+                        text: row.get(2)?,
+                        filename: row.get(3)?,
+                        size: row.get(4)?,
+                        can_remove: row.get(5)?,
+                    })
+                })?
+                .collect()
+        })
+        .await?;
+    Ok(Json(clips))
+}
+
+async fn add_text(
+    State(store): State<Store>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<CreatedClip>), ApiError> {
+    let owner = owner(&headers)?;
+    let text = std::str::from_utf8(&body)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "Paste some text first."))?
+        .to_owned();
+    let id = store
+        .query(move |connection| {
+            connection.execute(
+                "INSERT INTO clips (owner, text) VALUES (?1, ?2)",
+                params![owner, text],
+            )?;
+            Ok(connection.last_insert_rowid())
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(CreatedClip { id })))
+}
+
+async fn add_file(
+    State(store): State<Store>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<CreatedClip>), ApiError> {
+    let owner = owner(&headers)?;
+    let filename = headers
+        .get(FILENAME_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| percent_decode_str(value).decode_utf8().ok())
+        .filter(|name| {
+            !matches!(name.trim(), "" | "." | "..")
+                && name.len() <= 255
+                && !name.contains(['/', '\\'])
+                && !name.chars().any(char::is_control)
+        })
+        .ok_or(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Choose a file with a valid name.",
+        ))?
+        .into_owned();
+    let id = store
+        .query(move |connection| {
+            connection.execute(
+                "INSERT INTO clips (owner, filename, file) VALUES (?1, ?2, ?3)",
+                params![owner, filename, body.as_ref()],
+            )?;
+            Ok(connection.last_insert_rowid())
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(CreatedClip { id })))
+}
+
+async fn download(State(store): State<Store>, Path(id): Path<i64>) -> Result<Response, ApiError> {
+    let (filename, contents): (String, Vec<u8>) = store
+        .query(move |connection| {
+            connection
+                .query_row(
+                    "SELECT filename, file FROM clips WHERE id = ?1 AND file IS NOT NULL",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+        })
+        .await?
+        .ok_or_else(ApiError::missing)?;
+
+    let encoded = utf8_percent_encode(&filename, NON_ALPHANUMERIC);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename*=UTF-8''{encoded}"),
+            ),
+        ],
+        contents,
+    )
+        .into_response())
+}
+
+async fn remove_clip(
+    State(store): State<Store>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let owner = owner(&headers)?;
+    let removed = store
+        .query(move |connection| {
+            connection.execute(
+                "DELETE FROM clips WHERE id = ?1 AND owner = ?2",
+                params![id, owner],
+            )
+        })
+        .await?;
+    if removed == 0 {
+        return Err(ApiError::missing());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn response_headers(request: axum::extract::Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("cache-control", "no-store"),
+        ("x-content-type-options", "nosniff"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("referrer-policy", "no-referrer"),
+        (
+            "content-security-policy",
+            "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir =
+        env::var_os("NETCLIP_DATA_DIR").map_or_else(|| PathBuf::from("data"), PathBuf::from);
+    fs::create_dir_all(&data_dir)?;
+    let connection = Connection::open(data_dir.join("netclip.sqlite3"))?;
+    connection.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE IF NOT EXISTS clips (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+             owner TEXT NOT NULL,
+             text TEXT,
+             filename TEXT,
+             file BLOB,
+             CHECK (
+                 (text IS NOT NULL AND filename IS NULL AND file IS NULL)
+                 OR (text IS NULL AND filename IS NOT NULL AND file IS NOT NULL)
+             )
+         );",
+    )?;
+    let store = Store(Arc::new(Mutex::new(connection)));
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../web/index.html")) }),
+        )
+        .route(
+            "/app.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/app.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../web/app.css"),
+                )
+            }),
+        )
+        .route("/api/clips", get(list_clips))
+        .route(
+            "/api/clips/text",
+            post(add_text).layer(DefaultBodyLimit::max(MAX_TEXT_BYTES)),
+        )
+        .route(
+            "/api/clips/file",
+            post(add_file).layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
+        )
+        .route("/api/clips/{id}", delete(remove_clip))
+        .route("/api/clips/{id}/download", get(download))
+        .with_state(store)
+        .layer(middleware::from_fn(response_headers));
+
+    let bind = env::var("NETCLIP_BIND").unwrap_or_else(|_| "127.0.0.1:8081".into());
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    println!("Netclip listening on http://{}", listener.local_addr()?);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = terminate.recv() => {},
+                _ = tokio::signal::ctrl_c() => {},
+            }
+            return;
+        }
+    }
+    let _: io::Result<()> = tokio::signal::ctrl_c().await;
+}

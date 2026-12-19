@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Netclip</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <h1>Netclip</h1>
+      <p>Network clipboard</p>
+    </header>
+
+    <form id="composer" class="composer">
+      <label for="clip-text">New clip</label>
+      <textarea id="clip-text" rows="4" placeholder="Paste text here"></textarea>
+      <p id="selected-file" class="selected-file" hidden></p>
+      <div class="composer-actions">
+        <label class="button secondary" for="clip-file">Choose file</label>
+        <input type="file" id="clip-file" class="visually-hidden">
+        <button id="clear-file" class="plain" type="button" hidden>Clear file</button>
+        <button id="share" type="submit">Share</button>
+      </div>
+      <p id="composer-status" class="message" role="status" hidden></p>
+    </form>
+
+    <section aria-labelledby="feed-heading">
+      <header class="feed-heading">
+        <h2 id="feed-heading">Recent clips</h2>
+        <span id="connection" role="status"></span>
+      </header>
+      <p id="feed-status" class="message" role="status" hidden></p>
+      <p id="empty" class="empty">Loading clips…</p>
+      <ul id="clips" class="clips"></ul>
+    </section>
+  </main>
+</body>
+</html>
