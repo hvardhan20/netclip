@@ -18,7 +18,9 @@ Open `http://127.0.0.1:8081`. To test from another device on the LAN, start with
 
 ## CLI
 
-Download the archive for your system from [GitHub Releases](https://github.com/hvardhan20/netclip/releases). The `macos-arm64` build is for Apple Silicon, `macos-x86_64` is for Intel Macs, and the `linux-*` builds are for Linux. Extract the archive and run `./netclip --help`, or put the binary on your `PATH`. You can also install from a source checkout with `cargo install --locked --path .`.
+Download the archive for your system from [GitHub Releases](https://github.com/hvardhan20/netclip/releases). Choose `macos-arm64` for Apple Silicon, `macos-x86_64` for Intel Macs, or the corresponding `linux-*` build for Linux. On Windows, choose the `windows-x86_64.zip` archive for Intel or AMD PCs and `windows-arm64.zip` for ARM PCs.
+
+Extract the archive and run `./netclip --help` on macOS or Linux, or `.\netclip.exe --help` in PowerShell on Windows. You can also put the binary on your `PATH` or install from a source checkout with `cargo install --locked --path .`.
 
 Start the server with `netclip serve` or `netclip` on the host. In a terminal on another device, set `NETCLIP_URL` to the same URL you open in the browser.
 
