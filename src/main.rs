@@ -1,6 +1,9 @@
+mod cli;
+
 use std::{
     env, fs, io,
     path::PathBuf,
+    process::ExitCode,
     sync::{Arc, Mutex},
 };
 
@@ -11,11 +14,11 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -41,7 +44,7 @@ impl Store {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Clip {
     id: i64,
     created_at: String,
@@ -51,7 +54,7 @@ struct Clip {
     can_remove: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct CreatedClip {
     id: i64,
 }
@@ -81,20 +84,22 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn valid_owner_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn owner(headers: &HeaderMap) -> Result<String, ApiError> {
     headers
         .get(OWNER_HEADER)
         .and_then(|value| value.to_str().ok())
-        .filter(|value| {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        .filter(|value| valid_owner_id(value))
         .map(str::to_owned)
         .ok_or(ApiError(
             StatusCode::BAD_REQUEST,
-            "A browser ID is required.",
+            "A valid X-Netclip-Owner header is required.",
         ))
 }
 
@@ -138,7 +143,10 @@ async fn add_text(
     let text = std::str::from_utf8(&body)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .ok_or(ApiError(StatusCode::BAD_REQUEST, "Paste some text first."))?
+        .ok_or(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Provide nonempty UTF-8 text.",
+        ))?
         .to_owned();
     let id = store
         .query(move |connection| {
@@ -185,20 +193,33 @@ async fn add_file(
     Ok((StatusCode::CREATED, Json(CreatedClip { id })))
 }
 
-async fn download(State(store): State<Store>, Path(id): Path<i64>) -> Result<Response, ApiError> {
-    let (filename, contents): (String, Vec<u8>) = store
+enum ClipContent {
+    Text(String),
+    File(String, Vec<u8>),
+}
+
+async fn read_content(store: Store, id: i64, files_only: bool) -> Result<Response, ApiError> {
+    let content = store
         .query(move |connection| {
             connection
                 .query_row(
-                    "SELECT filename, file FROM clips WHERE id = ?1 AND file IS NOT NULL",
-                    [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    "SELECT text, filename, file FROM clips
+                     WHERE id = ?1 AND (NOT ?2 OR file IS NOT NULL)",
+                    params![id, files_only],
+                    |row| match row.get(0)? {
+                        Some(text) => Ok(ClipContent::Text(text)),
+                        None => Ok(ClipContent::File(row.get(1)?, row.get(2)?)),
+                    },
                 )
                 .optional()
         })
         .await?
         .ok_or_else(ApiError::missing)?;
 
+    let (filename, contents) = match content {
+        ClipContent::Text(text) => return Ok(text.into_response()),
+        ClipContent::File(filename, contents) => (filename, contents),
+    };
     let encoded = utf8_percent_encode(&filename, NON_ALPHANUMERIC);
     Ok((
         [
@@ -211,6 +232,17 @@ async fn download(State(store): State<Store>, Path(id): Path<i64>) -> Result<Res
         contents,
     )
         .into_response())
+}
+
+async fn clip_content(
+    State(store): State<Store>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    read_content(store, id, false).await
+}
+
+async fn download(State(store): State<Store>, Path(id): Path<i64>) -> Result<Response, ApiError> {
+    read_content(store, id, true).await
 }
 
 async fn remove_clip(
@@ -252,7 +284,17 @@ async fn response_headers(request: axum::extract::Request, next: Next) -> Respon
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
+    match cli::run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("netclip: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir =
         env::var_os("NETCLIP_DATA_DIR").map_or_else(|| PathBuf::from("data"), PathBuf::from);
     fs::create_dir_all(&data_dir)?;
@@ -305,7 +347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/clips/file",
             post(add_file).layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
         )
-        .route("/api/clips/{id}", delete(remove_clip))
+        .route("/api/clips/{id}", get(clip_content).delete(remove_clip))
         .route("/api/clips/{id}/download", get(download))
         .with_state(store)
         .layer(middleware::from_fn(response_headers));
