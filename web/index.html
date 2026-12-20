@@ -5,38 +5,79 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Netclip</title>
+  <script src="/theme.js"></script>
+  <link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
   <main>
     <header class="masthead">
-      <h1>Netclip</h1>
-      <p>Network clipboard</p>
+      <div class="brand">
+        <img src="/logo.png" width="60" height="60" alt="">
+        <div>
+          <h1>Netclip</h1>
+          <p>Network clipboard</p>
+        </div>
+      </div>
+      <button id="theme-toggle" class="theme-toggle secondary" type="button" aria-label="Dark mode" aria-pressed="false">
+        <span class="theme-symbol" aria-hidden="true">☾</span><span class="theme-label">Dark mode</span>
+      </button>
     </header>
 
-    <form id="composer" class="composer">
-      <label for="clip-text">New clip</label>
-      <textarea id="clip-text" rows="4" placeholder="Paste text here"></textarea>
-      <p id="selected-file" class="selected-file" hidden></p>
-      <div class="composer-actions">
-        <label class="button secondary" for="clip-file">Choose file</label>
-        <input type="file" id="clip-file" class="visually-hidden">
-        <button id="clear-file" class="plain" type="button" hidden>Clear file</button>
-        <button id="share" type="submit">Share</button>
-      </div>
-      <p id="composer-status" class="message" role="status" hidden></p>
-    </form>
-
-    <section aria-labelledby="feed-heading">
-      <header class="feed-heading">
-        <h2 id="feed-heading">Recent clips</h2>
-        <span id="connection" role="status"></span>
-      </header>
-      <p id="feed-status" class="message" role="status" hidden></p>
-      <p id="empty" class="empty">Loading clips…</p>
-      <ul id="clips" class="clips"></ul>
+    <section id="session-access" class="session-panel" aria-labelledby="join-heading">
+      <h2 id="join-heading">Join a session</h2>
+      <form id="join-form">
+        <label for="join-code">Four-character invite code</label>
+        <div class="join-fields">
+          <input id="join-code" type="text" maxlength="4" autocomplete="off" autocapitalize="characters"
+            spellcheck="false" pattern="[A-HJ-NP-Za-hj-np-z2-9]{4}" required>
+          <button id="join-session" type="submit">Join</button>
+        </div>
+      </form>
+      <button id="create-session" class="secondary" type="button">Open my session</button>
+      <p id="access-status" class="message" role="status" hidden></p>
     </section>
+
+    <div id="session-board" hidden>
+      <section class="session-panel session-bar" aria-labelledby="session-title">
+        <div>
+          <h2 id="session-title">Your session</h2>
+          <div id="invite" class="invite" hidden>
+            <span>Invite code</span>
+            <code id="invite-code"></code>
+            <button id="copy-invite" class="secondary" type="button">Copy code</button>
+          </div>
+          <p id="invite-expiry" class="invite-expiry" hidden></p>
+          <button id="renew-invite" class="secondary" type="button" hidden>Renew invite</button>
+        </div>
+        <button id="leave-session" class="plain" type="button">Leave</button>
+        <p id="session-status" class="message" role="status" hidden></p>
+      </section>
+
+      <form id="composer" class="composer">
+        <label for="clip-text">New clip</label>
+        <textarea id="clip-text" rows="4" placeholder="Paste text here"></textarea>
+        <p id="selected-file" class="selected-file" hidden></p>
+        <div class="composer-actions">
+          <label class="button secondary" for="clip-file">Choose file</label>
+          <input type="file" id="clip-file" class="visually-hidden">
+          <button id="clear-file" class="plain" type="button" hidden>Clear file</button>
+          <button id="share" type="submit">Share</button>
+        </div>
+        <p id="composer-status" class="message" role="status" hidden></p>
+      </form>
+
+      <section aria-labelledby="feed-heading">
+        <header class="feed-heading">
+          <h2 id="feed-heading">Recent clips</h2>
+          <span id="connection" role="status"></span>
+        </header>
+        <p id="feed-status" class="message" role="status" hidden></p>
+        <p id="empty" class="empty">Loading clips…</p>
+        <ul id="clips" class="clips"></ul>
+      </section>
+    </div>
   </main>
 </body>
 </html>

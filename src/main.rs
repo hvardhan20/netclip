@@ -1,4 +1,5 @@
 mod cli;
+mod sessions;
 
 use std::{
     env, fs, io,
@@ -59,7 +60,7 @@ struct CreatedClip {
     id: i64,
 }
 
-struct ApiError(StatusCode, &'static str);
+pub(crate) struct ApiError(StatusCode, &'static str);
 
 impl ApiError {
     fn internal(error: impl std::fmt::Display) -> Self {
@@ -91,34 +92,18 @@ fn valid_owner_id(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn owner(headers: &HeaderMap) -> Result<String, ApiError> {
-    headers
-        .get(OWNER_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| valid_owner_id(value))
-        .map(str::to_owned)
-        .ok_or(ApiError(
-            StatusCode::BAD_REQUEST,
-            "A valid X-Netclip-Owner header is required.",
-        ))
-}
-
 async fn list_clips(
     State(store): State<Store>,
-    headers: HeaderMap,
+    access: sessions::Access,
 ) -> Result<Json<Vec<Clip>>, ApiError> {
-    let owner = headers
-        .get(OWNER_HEADER)
-        .map(|_| self::owner(&headers))
-        .transpose()?;
     let clips = store
         .query(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT id, created_at, text, filename, length(file), coalesce(owner = ?1, 0)
-                 FROM clips ORDER BY id DESC",
+                "SELECT id, created_at, text, filename, length(file), owner = ?1
+                 FROM clips WHERE session_id = ?2 ORDER BY id DESC",
             )?;
             statement
-                .query_map([owner], |row| {
+                .query_map(params![access.device_id, access.session_id], |row| {
                     Ok(Clip {
                         id: row.get(0)?,
                         created_at: row.get(1)?,
@@ -136,10 +121,9 @@ async fn list_clips(
 
 async fn add_text(
     State(store): State<Store>,
-    headers: HeaderMap,
+    access: sessions::Access,
     body: Bytes,
 ) -> Result<(StatusCode, Json<CreatedClip>), ApiError> {
-    let owner = owner(&headers)?;
     let text = std::str::from_utf8(&body)
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -151,8 +135,8 @@ async fn add_text(
     let id = store
         .query(move |connection| {
             connection.execute(
-                "INSERT INTO clips (owner, text) VALUES (?1, ?2)",
-                params![owner, text],
+                "INSERT INTO clips (session_id, owner, text) VALUES (?1, ?2, ?3)",
+                params![access.session_id, access.device_id, text],
             )?;
             Ok(connection.last_insert_rowid())
         })
@@ -162,10 +146,10 @@ async fn add_text(
 
 async fn add_file(
     State(store): State<Store>,
+    access: sessions::Access,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<CreatedClip>), ApiError> {
-    let owner = owner(&headers)?;
     let filename = headers
         .get(FILENAME_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -184,8 +168,8 @@ async fn add_file(
     let id = store
         .query(move |connection| {
             connection.execute(
-                "INSERT INTO clips (owner, filename, file) VALUES (?1, ?2, ?3)",
-                params![owner, filename, body.as_ref()],
+                "INSERT INTO clips (session_id, owner, filename, file) VALUES (?1, ?2, ?3, ?4)",
+                params![access.session_id, access.device_id, filename, body.as_ref()],
             )?;
             Ok(connection.last_insert_rowid())
         })
@@ -198,14 +182,19 @@ enum ClipContent {
     File(String, Vec<u8>),
 }
 
-async fn read_content(store: Store, id: i64, files_only: bool) -> Result<Response, ApiError> {
+async fn read_content(
+    store: Store,
+    id: i64,
+    session_id: String,
+    files_only: bool,
+) -> Result<Response, ApiError> {
     let content = store
         .query(move |connection| {
             connection
                 .query_row(
                     "SELECT text, filename, file FROM clips
-                     WHERE id = ?1 AND (NOT ?2 OR file IS NOT NULL)",
-                    params![id, files_only],
+                     WHERE id = ?1 AND session_id = ?2 AND (NOT ?3 OR file IS NOT NULL)",
+                    params![id, session_id, files_only],
                     |row| match row.get(0)? {
                         Some(text) => Ok(ClipContent::Text(text)),
                         None => Ok(ClipContent::File(row.get(1)?, row.get(2)?)),
@@ -237,25 +226,29 @@ async fn read_content(store: Store, id: i64, files_only: bool) -> Result<Respons
 async fn clip_content(
     State(store): State<Store>,
     Path(id): Path<i64>,
+    access: sessions::Access,
 ) -> Result<Response, ApiError> {
-    read_content(store, id, false).await
+    read_content(store, id, access.session_id, false).await
 }
 
-async fn download(State(store): State<Store>, Path(id): Path<i64>) -> Result<Response, ApiError> {
-    read_content(store, id, true).await
+async fn download(
+    State(store): State<Store>,
+    Path(id): Path<i64>,
+    access: sessions::Access,
+) -> Result<Response, ApiError> {
+    read_content(store, id, access.session_id, true).await
 }
 
 async fn remove_clip(
     State(store): State<Store>,
     Path(id): Path<i64>,
-    headers: HeaderMap,
+    access: sessions::Access,
 ) -> Result<StatusCode, ApiError> {
-    let owner = owner(&headers)?;
     let removed = store
         .query(move |connection| {
             connection.execute(
-                "DELETE FROM clips WHERE id = ?1 AND owner = ?2",
-                params![id, owner],
+                "DELETE FROM clips WHERE id = ?1 AND session_id = ?2 AND owner = ?3",
+                params![id, access.session_id, access.device_id],
             )
         })
         .await?;
@@ -298,9 +291,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir =
         env::var_os("NETCLIP_DATA_DIR").map_or_else(|| PathBuf::from("data"), PathBuf::from);
     fs::create_dir_all(&data_dir)?;
-    let connection = Connection::open(data_dir.join("netclip.sqlite3"))?;
+    let mut connection = Connection::open(data_dir.join("netclip.sqlite3"))?;
     connection.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS clips (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -314,6 +308,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
              )
          );",
     )?;
+    sessions::initialize(&mut connection)?;
     let store = Store(Arc::new(Mutex::new(connection)));
     let app = Router::new()
         .route(
@@ -330,6 +325,33 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             }),
         )
         .route(
+            "/theme.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/theme.js"),
+                )
+            }),
+        )
+        .route(
+            "/logo.png",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/png")],
+                    include_bytes!("../web/logo.png").as_slice(),
+                )
+            }),
+        )
+        .route(
+            "/favicon.png",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/png")],
+                    include_bytes!("../web/favicon.png").as_slice(),
+                )
+            }),
+        )
+        .route(
             "/app.css",
             get(|| async {
                 (
@@ -337,6 +359,16 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     include_str!("../web/app.css"),
                 )
             }),
+        )
+        .route(
+            "/api/session",
+            get(sessions::current)
+                .post(sessions::create)
+                .delete(sessions::leave),
+        )
+        .route(
+            "/api/session/join",
+            post(sessions::join).layer(DefaultBodyLimit::max(256)),
         )
         .route("/api/clips", get(list_clips))
         .route(

@@ -17,7 +17,10 @@ use reqwest::{
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::{Clip, CreatedClip, FILENAME_HEADER, MAX_FILE_BYTES, MAX_TEXT_BYTES, OWNER_HEADER};
+use crate::{
+    Clip, CreatedClip, FILENAME_HEADER, MAX_FILE_BYTES, MAX_TEXT_BYTES, OWNER_HEADER,
+    sessions::{JoinCode, SESSION_HEADER, SessionInfo, device_id, valid_session_id},
+};
 
 type CliResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -40,6 +43,11 @@ struct Args {
 enum Command {
     /// Start the web server (default)
     Serve,
+    /// Create, join, or leave a clipboard session
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
     /// List clips newest first
     List {
         /// Print the full API response as JSON
@@ -59,6 +67,22 @@ enum Command {
     },
     /// Remove a clip posted with this CLI identity
     Remove { id: u64 },
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// Open this device's session and display its invite code
+    Create,
+    /// Join another device's session
+    Join { code: String },
+    /// Show the current session
+    Status {
+        /// Print the session ID, device ID, and invite details as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Leave the current session
+    Leave,
 }
 
 pub async fn run() -> CliResult {
@@ -87,6 +111,9 @@ pub async fn run() -> CliResult {
     identity.set_sensitive(true);
     let mut headers = HeaderMap::new();
     headers.insert(OWNER_HEADER, identity);
+    if let Some(session_id) = saved_session(&url, &owner)? {
+        headers.insert(SESSION_HEADER, HeaderValue::from_str(&session_id)?);
+    }
     let client = Client::builder()
         .default_headers(headers)
         .redirect(Policy::none())
@@ -97,6 +124,7 @@ pub async fn run() -> CliResult {
 
     match command {
         Command::Serve => unreachable!(),
+        Command::Session { command } => run_session(command, &client, &url, &owner).await?,
         Command::List { json } => {
             let clips: Vec<Clip> = send(client.get(clips)).await?.json().await?;
             let mut output = io::stdout().lock();
@@ -191,6 +219,100 @@ pub async fn run() -> CliResult {
             send(client.delete(url.join(&format!("/api/clips/{id}"))?)).await?;
         }
     }
+    Ok(())
+}
+
+async fn run_session(
+    command: SessionCommand,
+    client: &Client,
+    url: &Url,
+    owner: &str,
+) -> CliResult {
+    let endpoint = url.join("/api/session")?;
+    match command {
+        SessionCommand::Create => {
+            let session: SessionInfo = send(client.post(endpoint)).await?.json().await?;
+            save_session(url, owner, &session.session_id)?;
+            print_session(&session, false)?;
+        }
+        SessionCommand::Join { code } => {
+            let session: SessionInfo = send(
+                client
+                    .post(url.join("/api/session/join")?)
+                    .json(&JoinCode { code }),
+            )
+            .await?
+            .json()
+            .await?;
+            save_session(url, owner, &session.session_id)?;
+            print_session(&session, false)?;
+        }
+        SessionCommand::Status { json } => {
+            let session: SessionInfo = send(client.get(endpoint)).await?.json().await?;
+            print_session(&session, json)?;
+        }
+        SessionCommand::Leave => {
+            send(client.delete(endpoint)).await?;
+            if env::var_os("NETCLIP_SESSION").is_none() {
+                match fs::remove_file(session_path(url, owner)?) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_session(session: &SessionInfo, json: bool) -> CliResult {
+    let mut output = io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut output, session)?;
+        writeln!(output)?;
+    } else if let Some(code) = &session.code {
+        writeln!(output, "Invite code {code}")?;
+    } else if session.is_owner {
+        writeln!(
+            output,
+            "Invite expired. Run netclip session create to renew it."
+        )?;
+    } else {
+        writeln!(output, "Joined session")?;
+    }
+    Ok(())
+}
+
+fn session_path(url: &Url, owner: &str) -> CliResult<PathBuf> {
+    let origin = hex::encode(Sha256::digest(url.origin().ascii_serialization()));
+    Ok(config_dir()?.join(format!("session-{origin}-{}", device_id(owner))))
+}
+
+fn saved_session(url: &Url, owner: &str) -> CliResult<Option<String>> {
+    let session = if let Ok(session) = env::var("NETCLIP_SESSION") {
+        session
+    } else {
+        match fs::read_to_string(session_path(url, owner)?) {
+            Ok(session) => session,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if !valid_session_id(&session) {
+        return Err("The Netclip session ID is invalid.".into());
+    }
+    Ok(Some(session))
+}
+
+fn save_session(url: &Url, owner: &str, session: &str) -> CliResult {
+    if !valid_session_id(session) {
+        return Err("The server returned an invalid Netclip session ID.".into());
+    }
+    let config = config_dir()?;
+    fs::create_dir_all(&config)?;
+    let mut temporary = NamedTempFile::new_in(config)?;
+    temporary.write_all(session.as_bytes())?;
+    temporary.persist(session_path(url, owner)?)?;
     Ok(())
 }
 

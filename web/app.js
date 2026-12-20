@@ -1,5 +1,21 @@
 "use strict";
 
+const accessPanel = document.querySelector("#session-access");
+const board = document.querySelector("#session-board");
+const accessStatus = document.querySelector("#access-status");
+const joinForm = document.querySelector("#join-form");
+const joinCode = document.querySelector("#join-code");
+const joinSession = document.querySelector("#join-session");
+const createSession = document.querySelector("#create-session");
+const leaveSession = document.querySelector("#leave-session");
+const sessionTitle = document.querySelector("#session-title");
+const sessionStatus = document.querySelector("#session-status");
+const invite = document.querySelector("#invite");
+const inviteCode = document.querySelector("#invite-code");
+const inviteExpiry = document.querySelector("#invite-expiry");
+const copyInvite = document.querySelector("#copy-invite");
+const renewInvite = document.querySelector("#renew-invite");
+
 const composer = document.querySelector("#composer");
 const textInput = document.querySelector("#clip-text");
 const fileInput = document.querySelector("#clip-file");
@@ -13,23 +29,29 @@ const empty = document.querySelector("#empty");
 const list = document.querySelector("#clips");
 
 const ownerKey = "netclip.owner";
+const sessionKey = "netclip.session";
 const maxFileBytes = 25 * 1024 * 1024;
 const maxTextBytes = 64 * 1024;
 const dates = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const times = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
 
-let owner;
+let deviceKey;
+let savedSession;
 try {
-  owner = localStorage.getItem(ownerKey);
-  if (!/^[0-9a-f]{64}$/.test(owner ?? "")) {
-    owner = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+  deviceKey = localStorage.getItem(ownerKey);
+  if (!/^[0-9a-f]{64}$/.test(deviceKey ?? "")) {
+    deviceKey = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
       byte.toString(16).padStart(2, "0")
     ).join("");
-    localStorage.setItem(ownerKey, owner);
+    localStorage.setItem(ownerKey, deviceKey);
   }
+  savedSession = localStorage.getItem(sessionKey);
 } catch {
-  owner = null;
+  deviceKey = null;
 }
 
+let session = null;
+let sessionBusy = false;
 let file = null;
 let sharing = false;
 let requestNumber = 0;
@@ -58,25 +80,113 @@ function selectFile(nextFile) {
   message(composerStatus);
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, sessionId = session?.session_id) {
   const headers = new Headers(options.headers);
-  if (owner) headers.set("X-Netclip-Owner", owner);
+  if (deviceKey) headers.set("X-Netclip-Owner", deviceKey);
+  if (sessionId) headers.set("X-Netclip-Session", sessionId);
   const response = await fetch(path, { ...options, headers });
   if (!response.ok) {
-    if (response.status === 413) throw new Error("This clip exceeds the size limit.");
-    throw new Error(await response.text() || "Netclip could not complete the request.");
+    const error = new Error(
+      response.status === 413 ? "This request exceeds the size limit."
+        : await response.text() || "Netclip could not complete the request."
+    );
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
 
-async function copyClip(content, button) {
+function setSessionBusy(busy) {
+  sessionBusy = busy;
+  createSession.disabled = !deviceKey || busy;
+  joinSession.disabled = !deviceKey || busy;
+  renewInvite.disabled = busy;
+  leaveSession.disabled = busy || sharing;
+}
+
+function resetBoard() {
+  lastRendered = ++requestNumber;
+  snapshot = "";
+  list.replaceChildren();
+  empty.hidden = false;
+  empty.textContent = "Loading clips…";
+  connection.textContent = "";
+  textInput.value = "";
+  selectFile(null);
+  message(feedStatus);
+  message(sessionStatus);
+}
+
+function renderInvite() {
+  const active = Boolean(session.code && session.code_expires_at * 1000 > Date.now());
+  invite.hidden = !active;
+  inviteExpiry.hidden = !session.is_owner;
+  renewInvite.hidden = !session.is_owner || active;
+  inviteCode.textContent = active ? session.code : "";
+  if (session.is_owner) {
+    inviteExpiry.textContent = active
+      ? `Invite expires at ${times.format(session.code_expires_at * 1000)}.`
+      : "Invite expired.";
+  }
+}
+
+function openBoard(info) {
+  if (session?.session_id !== info.session_id) resetBoard();
+  session = info;
+  try {
+    localStorage.setItem(sessionKey, session.session_id);
+  } catch {
+    // The current tab can still use this session.
+  }
+  accessPanel.hidden = true;
+  board.hidden = false;
+  sessionTitle.textContent = session.is_owner ? "Your session" : "Joined session";
+  joinCode.value = "";
+  message(accessStatus);
+  renderInvite();
+  refresh();
+}
+
+function closeBoard(error = "", sessionId = session?.session_id) {
+  try {
+    if (localStorage.getItem(sessionKey) === sessionId) localStorage.removeItem(sessionKey);
+  } catch {
+    // The current tab can still leave the session.
+  }
+  session = null;
+  resetBoard();
+  board.hidden = true;
+  accessPanel.hidden = false;
+  message(accessStatus, error, Boolean(error));
+}
+
+async function openSession(path, options, restoredId) {
+  if (!deviceKey || sessionBusy) return;
+  const status = session ? sessionStatus : accessStatus;
+  setSessionBusy(true);
+  message(status);
+  try {
+    const response = await api(path, { ...options, signal: AbortSignal.timeout(5000) }, restoredId);
+    openBoard(await response.json());
+  } catch (error) {
+    if (restoredId && error.status === 401) {
+      closeBoard("Create or join a session to continue.", restoredId);
+    } else {
+      message(status, error.message, true);
+    }
+  } finally {
+    setSessionBusy(false);
+  }
+}
+
+async function copyClip(content, button, status = feedStatus) {
   try {
     if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
     await navigator.clipboard.writeText(content.textContent);
   } catch {
     const selection = window.getSelection();
     if (!selection) {
-      message(feedStatus, "Select the text and copy it manually.", true);
+      message(status, "Select the text and copy it manually.", true);
       return;
     }
     const range = document.createRange();
@@ -84,14 +194,37 @@ async function copyClip(content, button) {
     selection.removeAllRanges();
     selection.addRange(range);
     if (!document.execCommand("copy")) {
-      message(feedStatus, "Text selected. Use your browser’s Copy command.", true);
+      message(status, "Text selected. Use your browser’s Copy command.", true);
       return;
     }
     selection.removeAllRanges();
   }
   button.textContent = "Copied";
-  message(feedStatus);
-  setTimeout(() => { button.textContent = "Copy"; }, 1500);
+  message(status);
+  setTimeout(() => { button.textContent = button === copyInvite ? "Copy code" : "Copy"; }, 1500);
+}
+
+async function downloadClip(clip, button) {
+  const sessionId = session?.session_id;
+  button.disabled = true;
+  try {
+    const response = await api(`/api/clips/${clip.id}/download`, {}, sessionId);
+    const blob = await response.blob();
+    if (sessionId !== session?.session_id) return;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = clip.filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    message(feedStatus);
+  } catch (error) {
+    if (sessionId === session?.session_id) message(feedStatus, error.message, true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function removeClip(clip, button) {
@@ -128,11 +261,10 @@ function renderClip(clip) {
   const actions = document.createElement("div");
   actions.className = "clip-actions";
   if (clip.filename !== null) {
-    const download = document.createElement("a");
-    download.className = "button secondary";
-    download.href = `/api/clips/${clip.id}/download`;
-    download.download = clip.filename;
+    const download = document.createElement("button");
+    download.className = "secondary";
     download.textContent = "Download";
+    download.addEventListener("click", () => downloadClip(clip, download));
     actions.append(download);
   } else {
     const copy = document.createElement("button");
@@ -170,19 +302,26 @@ function renderFeed(clips) {
 }
 
 async function refresh() {
+  if (!session) return;
+  const sessionId = session.session_id;
+  renderInvite();
   const request = ++requestNumber;
   try {
-    const response = await api("/api/clips", { signal: AbortSignal.timeout(5000) });
+    const response = await api("/api/clips", { signal: AbortSignal.timeout(5000) }, sessionId);
     const payload = await response.text();
-    if (request < lastRendered) return;
+    if (request < lastRendered || sessionId !== session?.session_id) return;
     lastRendered = request;
     connection.textContent = "";
     if (payload !== snapshot) {
       renderFeed(JSON.parse(payload));
       snapshot = payload;
     }
-  } catch {
-    if (request < lastRendered) return;
+  } catch (error) {
+    if (request < lastRendered || sessionId !== session?.session_id) return;
+    if (error.status === 401) {
+      closeBoard("Create or join a session to continue.");
+      return;
+    }
     connection.textContent = "Can’t reach Netclip";
     if (!snapshot) empty.textContent = "Waiting for the board…";
   }
@@ -203,7 +342,7 @@ textInput.addEventListener("paste", (event) => {
 
 composer.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!owner || sharing) return;
+  if (!session || sessionBusy || sharing) return;
   const text = textInput.value;
   if ((!file && new TextEncoder().encode(text).length > maxTextBytes) || file?.size > maxFileBytes) {
     message(composerStatus, file ? "Files can be up to 25 MiB." : "Text can be up to 64 KiB.", true);
@@ -218,6 +357,7 @@ composer.addEventListener("submit", async (event) => {
   share.disabled = true;
   clearFile.disabled = true;
   fileInput.disabled = true;
+  leaveSession.disabled = true;
   textInput.readOnly = true;
   message(composerStatus, file ? "Uploading…" : "Sharing…");
   try {
@@ -242,15 +382,42 @@ composer.addEventListener("submit", async (event) => {
     clearFile.disabled = false;
     fileInput.disabled = false;
     textInput.readOnly = false;
+    leaveSession.disabled = sessionBusy;
   }
 });
 
-if (!owner) {
-  share.disabled = true;
-  message(composerStatus, "Allow browser storage to share clips you can remove later.", true);
+createSession.addEventListener("click", () => openSession("/api/session", { method: "POST" }));
+renewInvite.addEventListener("click", () => openSession("/api/session", { method: "POST" }));
+joinForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  openSession("/api/session/join", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code: joinCode.value }),
+  });
+});
+leaveSession.addEventListener("click", async () => {
+  if (!session || sessionBusy || sharing) return;
+  setSessionBusy(true);
+  try {
+    await api("/api/session", { method: "DELETE", signal: AbortSignal.timeout(5000) });
+    closeBoard();
+  } catch (error) {
+    if (error.status === 401) closeBoard();
+    else message(sessionStatus, error.message, true);
+  } finally {
+    setSessionBusy(false);
+  }
+});
+copyInvite.addEventListener("click", () => copyClip(inviteCode, copyInvite, sessionStatus));
+
+setSessionBusy(false);
+if (!deviceKey) {
+  message(accessStatus, "Allow browser storage to create a device ID and join a session.", true);
+} else if (/^[0-9a-f]{32}$/.test(savedSession ?? "")) {
+  openSession("/api/session", {}, savedSession);
 }
 
-refresh();
 setInterval(() => {
   if (!document.hidden) refresh();
 }, 3000);
