@@ -18,7 +18,9 @@ Open `http://127.0.0.1:8081`. To test from another device on the LAN, start with
 
 ## CLI
 
-Install the same binary on each terminal you want to use with `cargo install --locked --path .` from a source checkout. Start the server with `netclip serve` or `netclip` on the host. In a terminal on another device, set `NETCLIP_URL` to the same URL you open in the browser.
+Download the archive for your system from [GitHub Releases](https://github.com/hvardhan20/netclip/releases). The `macos-arm64` build is for Apple Silicon, `macos-x86_64` is for Intel Macs, and the `linux-*` builds are for Linux. Extract the archive and run `./netclip --help`, or put the binary on your `PATH`. You can also install from a source checkout with `cargo install --locked --path .`.
+
+Start the server with `netclip serve` or `netclip` on the host. In a terminal on another device, set `NETCLIP_URL` to the same URL you open in the browser.
 
 ```sh
 export NETCLIP_URL=https://netclip.example.com
